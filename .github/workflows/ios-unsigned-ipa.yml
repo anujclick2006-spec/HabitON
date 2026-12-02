@@ -30,7 +30,7 @@ on:
 jobs:
   build-unsigned-ios-ipa:
     name: Build Unsigned iOS IPA (Xcode 26+)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:
