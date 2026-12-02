@@ -1,0 +1,151 @@
+name: Build Unsigned iOS IPA (AltStore Sideloading)
+
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_version:
+        description: "Flutter SDK version to install"
+        required: false
+        default: "3.41.5"
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "lib/**"
+      - "ios/**"
+      - "pubspec.yaml"
+      - "pubspec.lock"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - "lib/**"
+      - "ios/**"
+      - "pubspec.yaml"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+
+jobs:
+  build-unsigned-ios-ipa:
+    name: Build Unsigned iOS IPA (Xcode 26+)
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select and verify Xcode 26+ (AlarmKit SDK)
+        run: |
+          set -euo pipefail
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app || true
+          # Prefer highest installed Xcode 26+ if multiple versions are available.
+          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK version: $SDK_VERSION"
+          MAJOR_SDK="${SDK_VERSION%%.*}"
+          if [ "$MAJOR_SDK" -lt 26 ]; then
+            echo "::error::iOS SDK 26+ is required to compile native AlarmKit support (found $SDK_VERSION)."
+            exit 1
+          fi
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ github.event.inputs.flutter_version || '3.41.5' }}
+          channel: "stable"
+          cache: true
+
+      - name: Verify Flutter environment and Dart packages
+        run: |
+          flutter --version
+          flutter pub get
+          flutter analyze --no-pub
+          flutter test --no-pub -r expanded
+
+      - name: Configure iOS dependencies (CocoaPods)
+        run: |
+          set -euo pipefail
+          # Pre-generate Flutter/Generated.xcconfig before running pod install.
+          flutter build ios --config-only --release --no-codesign
+          cd ios
+          pod install --repo-update
+          cd ..
+
+      - name: Run iOS XCTests (AlarmMappingTests) on Simulator
+        run: |
+          set -euo pipefail
+          flutter build ios --debug --simulator --no-codesign
+          SIM_ID="$(xcrun simctl list devices available -j | python3 -c "import json,sys; data=json.load(sys.stdin); devs=[d['udid'] for r,ds in data.get('devices',{}).items() if 'iOS' in r for d in ds if d.get('isAvailable') and 'iPhone' in d.get('name','')]; print(devs[0] if devs else '')")"
+          if [ -z "$SIM_ID" ]; then
+            echo "::warning::No available iPhone Simulator runtime found; skipping RunnerTests execution."
+            exit 0
+          fi
+          echo "Running RunnerTests on Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Debug \
+            -destination "id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned iOS Release app (Runner + HabitOnAlarmWidget + AlarmKit)
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign
+
+      - name: Verify embedded Widget Extension, AlarmKit linkage, and HabitON branding
+        run: |
+          set -euo pipefail
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          EXT_PATH="$APP_PATH/PlugIns/HabitOnAlarmWidget.appex"
+
+          test -d "$APP_PATH"
+          test -d "$EXT_PATH"
+
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+          EXT_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT_PATH/Info.plist")"
+          ALARM_DESC="$(/usr/libexec/PlistBuddy -c 'Print :NSAlarmKitUsageDescription' "$APP_PATH/Info.plist")"
+          LIVE_ACT="$(/usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "$APP_PATH/Info.plist")"
+
+          echo "Runner Bundle ID: $BUNDLE_ID"
+          echo "Extension Bundle ID: $EXT_ID"
+          echo "NSAlarmKitUsageDescription: $ALARM_DESC"
+          echo "NSSupportsLiveActivities: $LIVE_ACT"
+
+          test "$BUNDLE_ID" = "com.habiton.habitOn"
+          test "$EXT_ID" = "com.habiton.habitOn.HabitOnAlarmWidget"
+          test -n "$ALARM_DESC"
+
+          echo "Checking weak AlarmKit framework linkage on Runner and HabitOnAlarmWidget:"
+          otool -L "$APP_PATH/Runner" | grep -i AlarmKit || true
+          otool -L "$EXT_PATH/HabitOnAlarmWidget" | grep -i AlarmKit || true
+
+      - name: Package unsigned IPA for Windows AltStore / AltServer sideloading
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          STAGING_DIR="$(mktemp -d)"
+          mkdir -p "$STAGING_DIR/Payload"
+          cp -R "build/ios/iphoneos/Runner.app" "$STAGING_DIR/Payload/Runner.app"
+          (cd "$STAGING_DIR" && zip -qry "$GITHUB_WORKSPACE/dist/HabitON-unsigned.ipa" Payload)
+          rm -rf "$STAGING_DIR"
+          shasum -a 256 dist/HabitON-unsigned.ipa | tee dist/HabitON-unsigned.ipa.sha256
+          ls -lh dist/HabitON-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HabitON-iOS-Unsigned-IPA
+          path: |
+            dist/HabitON-unsigned.ipa
+            dist/HabitON-unsigned.ipa.sha256
+          retention-days: 30
+          if-no-files-found: error
